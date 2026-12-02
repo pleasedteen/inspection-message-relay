@@ -171,7 +171,7 @@ export async function runBenchmark(opts: BenchOptions = {}): Promise<BenchReport
   }
 
   // —— 硬性质：热语句必须走 SEARCH/索引，不允许 receipts/messages/bodies 全表 SCAN ——
-  for (const name of ['head_get', 'heads_list', 'receipt_by_triple', 'open_min', 'sweep_pending']) {
+  for (const name of ['head_get', 'heads_list', 'receipt_by_triple', 'open_min', 'sweep_pending', 'claim_request_get']) {
     const lines = plans[name] ?? [];
     const joined = lines.join(' | ');
     if (!/SEARCH/.test(joined)) {

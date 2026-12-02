@@ -23,7 +23,7 @@ npm test           # 构建 + 一条命令跑完所有功能验证与 10 万条�
 成功时末尾输出：
 
 ```
-✅ 全部通过：21 个检查组 · 总耗时 8.x s（要求 < 80s）
+✅ 全部通过：29 个检查组 · 总耗时 12.x s（要求 < 80s）
 ✅ 基准断言通过：领取计量条目在 0→100,000 积压间完全不变，热路径全部为索引 SEARCH。
 ```
 
@@ -79,12 +79,13 @@ npm run start -- --port 8787 --db ./data/inspection.db
 `POST /subscriptions/inspectors-a/claim?meter=1`
 
 ```json
-{ "lease_ms": 4000, "device_id": "pump-01" }
+{ "lease_ms": 4000, "device_id": "pump-01", "request_id": "c1_..." }
 ```
 
 - `lease_ms` 默认 30s，下限 50ms，上限 10min；`device_id` 可省略（claim-any）。
-- 有消息：`200 {"claim":{ ...message, "lease_token","lease_expires_at","delivery_count","redelivery" }}`。
-- 无消息：`{"claim":null,"blocked":{...LEASE_ACTIVE...}|null}`。
+- `request_id` 可省略；带上时该领取请求**幂等**（见 2.2.1）。
+- 有消息：`200 {"claim":{ ...message, "lease_token","lease_expires_at","delivery_count","redelivery" }, "request_id","claimed"}`。
+- 无消息：`{"claim":null,"blocked":{...LEASE_ACTIVE...}|null,"replay":{"state":"empty",...}}`。
 - `?meter=1` 时额外返回本次领取的存储访问计量（见第 5 节）。
 
 规则：
@@ -93,6 +94,34 @@ npm run start -- --port 8787 --db ./data/inspection.db
 2. 首次截止到期后，仍 `pending` 的订阅在领取时会被索引清扫批量置为 `skipped`（等价于“跳过它”），不影响其他订阅。
 3. 已领取（`claimed`）但未确认的回执，**无论首次截止是否已过**都保留重投权；`lease_expires_at <= now` 后可被同组任意工作者重领，下发新令牌、`delivery_count+1`。
 4. 确认 `POST .../ack {"message_id","token"}` 是条件更新：必须 `state='claimed'`、令牌为当前令牌、且 `lease_expires_at > 服务器时间`。否则分别得到 `INVALID_TOKEN` / `LEASE_EXPIRED` / `ALREADY_ACKED` / `NOT_CLAIMED`（409）。
+
+#### 2.2.1 领取幂等：提交成功但响应丢失
+
+服务端为每个 `(订阅, request_id)` 保存一条**永久**的领取记录（`claim_requests`）。同一
+`request_id` 的任何后续请求都只结算原结果，**不会**再领取、不会增加 `delivery_count`、
+不会推进队头：
+
+- 原租约仍有效 → `claimed:false`，`claim` 返回**原消息、原令牌、原到期时间、原投递次数**；
+  服务重启后依然如此（记录与回执都在同一个 DB）。
+- 原结果为空 → 仍返回 `{"claim":null}`（`replay.state="empty"`）；之后到达的新消息留给新尝试。
+- 原租约为已确认 / 已到期 / 已被同组重领取代 → `claim:null`，`replay.state` 分别为
+  `acked` / `lease_expired` / `superseded`（明确终态）。
+- 记录会随历史清理与服务重启保留：即使正文已回收，旧请求也**永远不能再次领取**。
+
+SDK 负责生成 `request_id` 并在**有限总窗口**（默认 2s，可配，上限 15s）内自动重发同一次领取：
+
+```ts
+const c = new InspectionClient(url);
+await c.claim(subId, { lease_ms: 4000, device_id: 'pump-01' });  // 默认自动重试
+await c.claim(subId, { attempt_id: 'job-42' });                  // 跨进程重启稳定重放
+await c.claim(subId, { no_retry: true });                        // 只发一次
+await c.claim(subId, { retry_window_ms: 800 });                  // 自定义总窗口
+await c.claimReplay(subId, requestId);                           // 对已知请求重放
+```
+
+窗口耗尽时 SDK 抛出 `claim retry window exhausted after N attempt(s)`（`cause` 为最后一次
+传输错误）。`request_id` 由 `(订阅, 设备, 租约, attempt_id)` 哈希得到，因此重启后的进程只要
+复用同一 `attempt_id`，重发的就是“同一次领取”。
 
 ### 2.3 队头阻塞（同设备保序，其他设备放行）
 
@@ -166,8 +195,16 @@ npm run fixture:subscribe -- --name inspectors-a --mode drop --lease-ms 1500
 npm run fixture:subscribe -- --name inspectors-a --max 1
 ```
 
-关键事件以 `@@READY@@ / @@CLAIM@@ / @@ACK@@ / @@DONE@@` 行输出（含令牌、租期边界、投递次数）。
+关键事件以 `@@READY@@ / @@CLAIM@@ / @@ACK@@ / @@REPLAY@@ / @@DONE@@` 行输出（含令牌、租期边界、投递次数、request_id）。
 `--device pump-01` 可只处理一台设备；`--max Infinity` 持续轮询。
+
+断线后可对**同一次领取**做幂等重放（而不是等租期重领）：
+
+```bash
+# drop 模式输出的 @@CLAIM@@ 里带有 request_id
+npm run fixture:subscribe -- --name inspectors-a --mode replay --request-id <request_id>
+# @@REPLAY@@ 行给出 state=claimed|acked|lease_expired|superseded|empty
+```
 
 ---
 
@@ -177,7 +214,7 @@ npm run fixture:subscribe -- --name inspectors-a --max 1
 npm test        # = tsc 构建 + node dist/test/run-all.js
 ```
 
-编排器会在临时目录启动真实 HTTP 服务子进程，全部通过约 **8–12 秒**（含 10 万基准），覆盖：
+编排器会在临时目录启动真实 HTTP 服务子进程，全部通过约 **12 秒**（含 10 万基准），覆盖：
 
 1. **注册生效边界**：先发布的消息，后注册的组收不到；注册后的消息正常收。
 2. **并发发布**：并发拉起 **3 个真实发布夹具进程**，每进程 20 条、进程内并发 6，打同一设备；
@@ -193,7 +230,12 @@ npm test        # = tsc 构建 + node dist/test/run-all.js
    越过崩溃前的绝对租期边界后可重投；首次截止的绝对时间同样原样恢复并在越界后跳过。
 7. **手动清理**：claimed 与 pending-alive 正文保留；过期未领、全员已过截止/已确认的正文被实际回收；
    返回数 ≥2 且对应 `body_reclaimed=true`；第二次清理精确返回 0。
-8. **基准与计量硬断言**：见第 5 节。
+8. **领取幂等（新增）**：注入“提交成功但响应丢失”，SDK 在窗口内重发同一 `request_id`，
+   断言返回原消息/原令牌/原到期时间、`delivery_count` 不变；窗口耗尽会终止重试并抛错；
+   租约到期后由其他工作者重领 → 旧请求 `superseded`；已确认 → `acked`；已到期 → `lease_expired`；
+   原结果为空 → 仍空、新消息留给新尝试；`kill -9` 重启后原租约有效仍返回原结果；
+   历史清理回收正文并重启后，旧请求依旧不能再次领取。
+9. **基准与计量硬断言**：见第 5 节。
 
 ---
 
@@ -289,11 +331,12 @@ inspection-service/
 ├── src/
 │   ├── main.ts              # 启动入口 / 参数解析 / 优雅关闭
 │   ├── server.ts            # 内置 http JSON API + port-file
-│   ├── client.ts            # HTTP SDK（夹具与测试使用）
+│   ├── claim-request.ts     # 幂等领取的公共类型 / request_id 派生（无 SQLite 依赖）
+│   ├── client.ts            # HTTP SDK（幂等重试、request_id、断线重放；夹具与测试使用）
 │   ├── db.ts                # node:sqlite、PRAGMA、schema、事务包装
 │   ├── errors.ts
 │   ├── meter.ts             # 存储访问计量器
-│   ├── service.ts           # 注册/发布取号/领取重投/ack/队头/清理/查询计划
+│   ├── service.ts           # 注册/发布取号/领取重投/幂等重放/ack/队头/清理/查询计划
 │   ├── bench.ts             # 0→100k 领取开销夹具与硬断言（也可 npm run bench）
 │   ├── fixtures/
 │   │   ├── publish.ts       # 本地发布夹具（可多进程）

@@ -107,6 +107,23 @@ CREATE TABLE IF NOT EXISTS heads (
   seq        INTEGER NOT NULL,
   PRIMARY KEY (sub_id, device_id)
 ) WITHOUT ROWID;
+
+-- 领取请求幂等记录：同一 (订阅, request_id) 在一次事务里只会产生一个结果。
+-- 记录永久保留（手动清理、服务重启都不会删除），因此旧请求永远不能再次领取 ——
+-- 即使原消息正文已被回收、原租约已确认/过期/被重领，重放也只返回当时的终态。
+CREATE TABLE IF NOT EXISTS claim_requests (
+  sub_id           TEXT NOT NULL REFERENCES subscriptions(id),
+  request_id       TEXT NOT NULL,
+  outcome          TEXT NOT NULL CHECK (outcome IN ('claimed','empty')),
+  msg_id           TEXT REFERENCES messages(id),
+  lease_token      TEXT,
+  lease_expires_at INTEGER,
+  delivery_count   INTEGER,
+  redelivery       INTEGER,
+  blocked_json     TEXT,
+  created_at       INTEGER NOT NULL,
+  PRIMARY KEY (sub_id, request_id)
+) WITHOUT ROWID;
 `;
 
 export function openDatabase(file: string): SqliteDatabase {

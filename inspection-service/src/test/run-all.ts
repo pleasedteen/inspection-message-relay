@@ -13,7 +13,7 @@ import { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
 // stdio 固定为 ignore/pipe/pipe，运行时一定是带非空 stdout/stderr 的子进程
 const spawnNode = (...args: Parameters<typeof spawn>): ChildProcessWithoutNullStreams =>
   spawn(...args) as unknown as ChildProcessWithoutNullStreams;
-import { InspectionClient, ClientError } from '../client';
+import { InspectionClient, ClientError, deriveRequestId } from '../client';
 import { runBenchmark } from '../bench';
 
 const DIST_DIR = path.resolve(__dirname, '..');
@@ -412,8 +412,301 @@ async function main(): Promise<void> {
     assert.equal(again.reclaimed_bodies, 0);
   });
 
-  // ------------------------------------------------------------ 8. 基准
-  section('8. 领取开销基准（0 / 1k / 10k / 100k，含计量与查询计划断言）');
+  // ------------------------------------------------------------ 8. 领取提交后响应丢失（SDK 幂等重试）
+  section('8. SDK 幂等领取：提交后响应丢失 / 服务重启 / 其他工作者重领');
+  await check('提交后响应丢失：SDK 自动重试同一请求，返回原消息/原令牌/原到期时间，投递次数不变', async () => {
+    C.idem = await client.register('grp-idem');
+    C.idemMsg = await client.publish({
+      device_id: 'dev-idem-a',
+      first_claim_ttl_ms: 120_000,
+      payload: { task: 'idem' },
+    });
+    const attemptId = 'attempt-lost-response-1';
+    const idemLease = (C.idemLease = 1_500); // 短租期：后面只需等约 1.5s 就能观察到期/重领终态
+    const requestId = deriveRequestId({
+      sub: C.idem.id,
+      device: 'dev-idem-a',
+      leaseMs: idemLease,
+      attemptId,
+    });
+
+    // 第一次真实提交，但把响应“丢掉”（模拟网络中断）；随后 SDK 必须自动重发同一 request_id。
+    let lost = false;
+    const injected = new InspectionClient(server.url);
+    injected.claimTransport = async () => {
+      if (!lost) {
+        lost = true;
+        await client.claimRaw(C.idem.id, requestId, {
+          lease_ms: idemLease,
+          device_id: 'dev-idem-a',
+        });
+        throw new Error('模拟：响应在返回途中丢失');
+      }
+      return client.claimRaw(C.idem.id, requestId, {
+        lease_ms: idemLease,
+        device_id: 'dev-idem-a',
+      });
+    };
+    const res = await injected.claim(C.idem.id, {
+      lease_ms: idemLease,
+      device_id: 'dev-idem-a',
+      attempt_id: attemptId,
+      retry_window_ms: 3_000,
+    });
+    assert.equal(lost, true, '第一次必须已真实提交');
+    assert.ok(res.claimed === false, 'SDK 应识别为重放而非新领取');
+    assert.equal(res.replay?.state, 'claimed');
+    assert.equal(res.claim?.id, C.idemMsg.id);
+    assert.equal(res.claim?.lease_token, res.replay?.lease_token);
+    assert.equal(res.claim?.lease_expires_at, res.replay?.lease_expires_at);
+    assert.equal(res.claim?.delivery_count, 1);
+    C.idemRequestId = requestId;
+    C.idemToken = res.claim!.lease_token;
+    C.idemExpires = res.claim!.lease_expires_at;
+
+    // 原租约有效时再次重放：仍是同一令牌/到期时间，投递次数不变。
+    const again = await client.claimReplay(C.idem.id, requestId);
+    assert.equal(again.replay?.state, 'claimed');
+    assert.equal(again.claim?.lease_token, C.idemToken);
+    assert.equal(again.claim?.lease_expires_at, C.idemExpires);
+    assert.equal(again.claim?.delivery_count, 1);
+    const detail = await client.messageReceipts(C.idemMsg.id);
+    const rcpt = detail.receipts.find((r: any) => r.sub_id === C.idem.id);
+    assert.equal(rcpt.claim_count, 1, '重试不得增加投递次数');
+  });
+
+  await check('有限窗口耗尽：SDK 停止重试并抛错，不无限等待', async () => {
+    const broken = new InspectionClient(server.url);
+    broken.claimTransport = async () => {
+      throw new Error('永远不可达');
+    };
+    const t0 = Date.now();
+    await assert.rejects(
+      broken.claim(C.idem.id, {
+        lease_ms: 5_000,
+        device_id: 'dev-idem-a',
+        retry_window_ms: 400,
+        retry_base_delay_ms: 40,
+      }),
+      /retry window exhausted/,
+    );
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed >= 300 && elapsed < 2_000, `窗口应在约 400ms 结束，实际 ${elapsed}ms`);
+  });
+
+  await check('原租约被同订阅其他工作者重领后，旧请求重放返回 superseded 终态且不再次领取', async () => {
+    await waitUntil(() => Date.now() >= C.idemExpires + 40, 4_000);
+    // 新尝试（新 request_id）在旧租约到期后重领着同一条消息。
+    const fresh = await client.claim(C.idem.id, {
+      lease_ms: C.idemLease,
+      device_id: 'dev-idem-a',
+      attempt_id: 'attempt-after-expiry',
+    });
+    assert.equal(fresh.claim?.id, C.idemMsg.id);
+    assert.equal(fresh.claim?.delivery_count, 2);
+    assert.equal(fresh.claim?.redelivery, true);
+
+    const replay = await client.claimReplay(C.idem.id, C.idemRequestId);
+    assert.equal(replay.claim, null);
+    assert.equal(replay.replay?.state, 'superseded');
+    assert.equal(replay.replay?.lease_token, C.idemToken);
+    assert.equal(replay.replay?.delivery_count, 1);
+
+    // 旧令牌已失效；新尝试的令牌有效。
+    await expectClientError(
+      client.ack(C.idem.id, C.idemMsg.id, C.idemToken),
+      'INVALID_TOKEN',
+    );
+    await client.ack(C.idem.id, C.idemMsg.id, fresh.claim!.lease_token);
+  });
+
+  await check('原租约已确认 / 已到期：重放分别给出 acked / lease_expired 终态', async () => {
+    // 已确认
+    const ackedReq = deriveRequestId({
+      sub: C.idem.id,
+      device: 'dev-idem-a',
+      leaseMs: C.idemLease,
+      attemptId: 'attempt-after-expiry',
+    });
+    const acked = await client.claimReplay(C.idem.id, ackedReq);
+    assert.equal(acked.replay?.state, 'acked');
+
+    // 已到期：再发布一条，领取后等租期过去。
+    C.expMsg = await client.publish({ device_id: 'dev-idem-b', first_claim_ttl_ms: 120_000 });
+    const expReq = deriveRequestId({
+      sub: C.idem.id,
+      device: 'dev-idem-b',
+      leaseMs: 600,
+      attemptId: 'attempt-expiring',
+    });
+    const claimed = await client.claim(C.idem.id, {
+      lease_ms: 600,
+      device_id: 'dev-idem-b',
+      attempt_id: 'attempt-expiring',
+    });
+    assert.equal(claimed.claim?.id, C.expMsg.id);
+    await sleep(750);
+    const expired = await client.claimReplay(C.idem.id, expReq);
+    assert.equal(expired.claim, null);
+    assert.equal(expired.replay?.state, 'lease_expired');
+    assert.equal(expired.replay?.message_id, C.expMsg.id);
+  });
+
+  await check('原租约先被取代、随后由新领取确认：旧请求重放仍是 superseded（不误报 acked）', async () => {
+    C.race = await client.register('grp-idem-race');
+    C.raceMsg = await client.publish({ device_id: 'dev-idem-race', first_claim_ttl_ms: 120_000 });
+    const raceLease = 500;
+    const oldReq = deriveRequestId({
+      sub: C.race.id,
+      device: 'dev-idem-race',
+      leaseMs: raceLease,
+      attemptId: 'attempt-race-old',
+    });
+    const old = await client.claim(C.race.id, {
+      lease_ms: raceLease,
+      device_id: 'dev-idem-race',
+      attempt_id: 'attempt-race-old',
+    });
+    assert.equal(old.claim?.id, C.raceMsg.id);
+    await waitUntil(() => Date.now() >= old.claim!.lease_expires_at + 30, 2_000);
+    const next = await client.claim(C.race.id, {
+      lease_ms: 30_000,
+      device_id: 'dev-idem-race',
+      attempt_id: 'attempt-race-new',
+    });
+    assert.equal(next.claim?.delivery_count, 2);
+    await client.ack(C.race.id, C.raceMsg.id, next.claim!.lease_token);
+
+    const replay = await client.claimReplay(C.race.id, oldReq);
+    assert.equal(replay.claim, null);
+    assert.equal(replay.replay?.state, 'superseded');
+  });
+
+  await check('原结果为空仍返回空；之后到达的新消息留给新尝试', async () => {
+    C.empty = await client.register('grp-idem-empty');
+    const attemptId = 'attempt-empty';
+    const requestId = deriveRequestId({
+      sub: C.empty.id,
+      device: 'dev-idem-empty',
+      leaseMs: 10_000,
+      attemptId,
+    });
+    const first = await client.claim(C.empty.id, {
+      lease_ms: 10_000,
+      device_id: 'dev-idem-empty',
+      attempt_id: attemptId,
+    });
+    assert.equal(first.claim, null);
+    assert.equal(first.request_id, requestId);
+    const firstReplay = await client.claimReplay(C.empty.id, requestId);
+    assert.equal(firstReplay.replay?.state, 'empty');
+    assert.equal(firstReplay.claimed, false);
+
+    C.emptyMsg = await client.publish({ device_id: 'dev-idem-empty', first_claim_ttl_ms: 120_000 });
+    const replay = await client.claimReplay(C.empty.id, requestId);
+    assert.equal(replay.claim, null, '旧请求不得领取后来到达的新消息');
+    assert.equal(replay.replay?.state, 'empty');
+    assert.equal(replay.claimed, false);
+
+    const fresh = await client.claim(C.empty.id, {
+      lease_ms: 10_000,
+      device_id: 'dev-idem-empty',
+      attempt_id: 'attempt-empty-2',
+    });
+    assert.equal(fresh.claim?.id, C.emptyMsg.id, '新尝试应领到新消息');
+    await client.ack(C.empty.id, C.emptyMsg.id, fresh.claim!.lease_token);
+  });
+
+  await check('kill -9 后以同一 DB 重启：原租约有效时重放仍返回原消息/令牌/到期时间', async () => {
+    C.restart = await client.register('grp-idem-restart');
+    C.restartMsg = await client.publish({
+      device_id: 'dev-idem-restart',
+      first_claim_ttl_ms: 600_000,
+    });
+    const attemptId = 'attempt-survives-restart';
+    const requestId = deriveRequestId({
+      sub: C.restart.id,
+      device: 'dev-idem-restart',
+      leaseMs: 60_000,
+      attemptId,
+    });
+    const claimed = await client.claim(C.restart.id, {
+      lease_ms: 60_000,
+      device_id: 'dev-idem-restart',
+      attempt_id: attemptId,
+    });
+    assert.equal(claimed.claim?.id, C.restartMsg.id);
+    C.restartToken = claimed.claim!.lease_token;
+    C.restartExpires = claimed.claim!.lease_expires_at;
+    C.restartRequestId = requestId;
+
+    await kill9(server.child);
+    server = await startServer();
+    client = new InspectionClient(server.url);
+    await client.waitHealthy();
+
+    const replay = await client.claimReplay(C.restart.id, requestId, {
+      lease_ms: 60_000,
+      device_id: 'dev-idem-restart',
+    });
+    assert.equal(replay.replay?.state, 'claimed');
+    assert.equal(replay.claim?.id, C.restartMsg.id);
+    assert.equal(replay.claim?.lease_token, C.restartToken);
+    assert.equal(replay.claim?.lease_expires_at, C.restartExpires);
+    assert.equal(replay.claim?.delivery_count, 1);
+    const detail = await client.messageReceipts(C.restartMsg.id);
+    const rcpt = detail.receipts.find((r: any) => r.sub_id === C.restart.id);
+    assert.equal(rcpt.claim_count, 1, '重启后重放不得再次领取');
+    await client.ack(C.restart.id, C.restartMsg.id, replay.claim!.lease_token);
+  });
+
+  await check('历史清理 + 服务重启后，旧请求仍不能再次领取（正文已回收）', async () => {
+    C.hist = await client.register('grp-idem-hist');
+    C.histMsg = await client.publish({ device_id: 'dev-idem-hist', first_claim_ttl_ms: 400 });
+    const attemptId = 'attempt-history';
+    const requestId = deriveRequestId({
+      sub: C.hist.id,
+      device: 'dev-idem-hist',
+      leaseMs: 10_000,
+      attemptId,
+    });
+    const claimed = await client.claim(C.hist.id, {
+      lease_ms: 10_000,
+      device_id: 'dev-idem-hist',
+      attempt_id: attemptId,
+    });
+    assert.equal(claimed.claim?.id, C.histMsg.id);
+    const token = claimed.claim!.lease_token;
+
+    // 越过首次截止，回收正文（已领取未确认原本会阻止回收；先确认再清）。
+    await client.ack(C.hist.id, C.histMsg.id, token);
+    await sleep(450);
+    const gc = await client.cleanup();
+    assert.ok(gc.reclaimed_bodies >= 1, '应至少回收本条正文');
+    const detail = await client.messageReceipts(C.histMsg.id);
+    assert.equal(detail.message.body_reclaimed, true);
+
+    await kill9(server.child);
+    server = await startServer();
+    client = new InspectionClient(server.url);
+    await client.waitHealthy();
+
+    const replay = await client.claimReplay(C.hist.id, requestId);
+    assert.equal(replay.claim, null);
+    assert.equal(replay.replay?.state, 'acked');
+    assert.equal(replay.replay?.body_reclaimed, true);
+
+    // 即使旧请求永远重放，订阅也不会再领到这条已被清理的消息。
+    const nothing = await client.claim(C.hist.id, {
+      lease_ms: 10_000,
+      device_id: 'dev-idem-hist',
+      attempt_id: 'attempt-history-new',
+    });
+    assert.equal(nothing.claim, null);
+  });
+
+  // ------------------------------------------------------------ 9. 基准
+  section('9. 领取开销基准（0 / 1k / 10k / 100k，含计量与查询计划断言）');
   let benchOk = false;
   try {
     const report = await runBenchmark({ scales: [0, 1_000, 10_000, 100_000], rounds: 150 });

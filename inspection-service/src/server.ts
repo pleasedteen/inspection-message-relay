@@ -56,6 +56,8 @@ export function createHttpServer(service: InspectionService): http.Server {
           {
             lease_ms: body?.lease_ms,
             device_id: body?.device_id,
+            // request_id 可放请求体或查询串（查询串便于 curl 手工重放）。
+            request_id: body?.request_id ?? url.searchParams.get('request_id') ?? undefined,
           },
           Date.now(),
         );

@@ -1,10 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { SqliteDatabase, withTx } from './db';
 import { ApiError, badRequest, conflict, notFound } from './errors';
-import { Meter, MeterSnapshot } from './meter';
+import { Meter } from './meter';
+import {
+  ClaimReplay,
+  ClaimReplayState,
+  ClaimResult,
+  deriveRequestId,
+  normalizeRequestId,
+} from './claim-request';
 
 export const DEFAULT_LEASE_MS = 30_000;
 export const MAX_LEASE_MS = 10 * 60_000;
+
+export type { ClaimReplay, ClaimReplayState, ClaimResult, deriveRequestId };
 
 export interface PublishInput {
   device_id?: unknown;
@@ -19,6 +28,8 @@ export interface PublishInput {
 export interface ClaimOptions {
   lease_ms?: number;
   device_id?: string;
+  /** 由 SDK 生成的领取请求标识；同一标识重发只会得到同一次领取的结果。 */
+  request_id?: string;
 }
 
 interface SubRow {
@@ -50,6 +61,10 @@ const HOT_SQL: Record<string, { sql: string; params: unknown[] }> = {
     sql: `UPDATE receipts SET state = 'skipped', terminal_at = ?
           WHERE sub_id = ? AND state = 'pending' AND first_deadline_at <= ?`,
     params: [1, 's', 1],
+  },
+  claim_request_get: {
+    sql: `SELECT * FROM claim_requests WHERE sub_id = ? AND request_id = ?`,
+    params: ['s', 'r'],
   },
   cleanup_predicate: {
     sql: `SELECT m.id FROM messages m
@@ -253,17 +268,22 @@ export class InspectionService {
     opts: ClaimOptions = {},
     now = Date.now(),
     meter: Meter = new Meter(),
-  ): {
-    claim: Record<string, unknown> | null;
-    blocked?: Record<string, unknown> | null;
-    meter: MeterSnapshot;
-    server_time: number;
-  } {
+  ): ClaimResult {
     const sub = this.requireSub(idOrName, meter);
     const leaseMs = normalizeLease(opts.lease_ms);
     const onlyDevice = opts.device_id ? String(opts.device_id).trim() : null;
+    const requestId = normalizeRequestId(opts.request_id);
 
     return withTx(this.db, () => {
+      // —— 幂等入口：同一 (订阅, request_id) 已有记录时绝不重新领取，只结算原结果/终态。
+      // 放在清扫与任何状态变更之前，因此重试不会额外推进队头、不会产生新投递。
+      if (requestId) {
+        const prev = this.getClaimRequest(sub.id, requestId, meter);
+        if (prev) {
+          return this.replayClaim(sub.id, requestId, prev, meter, now);
+        }
+      }
+
       // —— 本次领取触发的清扫①：本订阅所有已过首次截止、仍 pending 的回执一次性置 skipped。
       // 走 (sub_id, first_deadline_at) 局部索引范围；不触碰其他订阅（含其重投积压）。
       const swept = this.db
@@ -341,7 +361,9 @@ export class InspectionService {
               .run(token, expiresAt, now, now, sub.id, rcpt.msg_id);
             meter.write(r.changes);
             if (Number(r.changes) === 1) {
-              return this.claimResponse(rcpt.msg_id, token, expiresAt, 1, false, meter, now);
+              return this.claimResponse(
+                sub.id, requestId, rcpt.msg_id, token, expiresAt, 1, false, meter, now,
+              );
             }
             continue; // 极端竞争下重试
           }
@@ -373,7 +395,9 @@ export class InspectionService {
             meter.write(r.changes);
             if (Number(r.changes) === 1) {
               const count = Number(rcpt.claim_count) + 1;
-              return this.claimResponse(rcpt.msg_id, token, expiresAt, count, true, meter, now);
+              return this.claimResponse(
+                sub.id, requestId, rcpt.msg_id, token, expiresAt, count, true, meter, now,
+              );
             }
             continue;
           }
@@ -381,11 +405,11 @@ export class InspectionService {
 
         // 指定设备时不扫描 / 领取其他设备，直接把该设备的阻塞原因返回。
         if (onlyDevice) {
-          return { claim: null, blocked: firstBlocked, meter: meter.snapshot(), server_time: now };
+          return this.emptyClaim(sub.id, requestId, firstBlocked, meter, now);
         }
       }
 
-      return { claim: null, blocked: firstBlocked, meter: meter.snapshot(), server_time: now };
+      return this.emptyClaim(sub.id, requestId, firstBlocked, meter, now);
     });
   }
 
@@ -439,6 +463,8 @@ export class InspectionService {
   }
 
   private claimResponse(
+    subId: string,
+    requestId: string | null,
     msgId: string,
     token: string,
     expiresAt: number,
@@ -446,11 +472,27 @@ export class InspectionService {
     redelivery: boolean,
     meter: Meter,
     now: number,
-  ) {
+  ): ClaimResult {
     meter.seek(); // messages PK
     meter.seek(); // bodies PK
     const view = this.getMessageView(msgId)!;
     meter.read(2);
+    if (requestId) {
+      // 与状态变更同事务记录：响应一旦提交，之后任意时刻重放都能拿到同一次领取。
+      this.insertClaimRequest({
+        subId,
+        requestId,
+        outcome: 'claimed',
+        msgId,
+        token,
+        expiresAt,
+        deliveryCount,
+        redelivery,
+        blocked: null,
+        createdAt: now,
+      });
+      meter.write();
+    }
     return {
       claim: {
         ...view,
@@ -462,7 +504,205 @@ export class InspectionService {
       blocked: null,
       meter: meter.snapshot(),
       server_time: now,
+      request_id: requestId ?? undefined,
+      claimed: true,
     };
+  }
+
+  private emptyClaim(
+    subId: string,
+    requestId: string | null,
+    blocked: Record<string, unknown> | null,
+    meter: Meter,
+    now: number,
+  ): ClaimResult {
+    if (requestId) {
+      // 原结果为空也要记录：重试永远返回空，绝不会把之后才到达的新消息补给旧请求。
+      this.insertClaimRequest({
+        subId,
+        requestId,
+        outcome: 'empty',
+        msgId: null,
+        token: null,
+        expiresAt: null,
+        deliveryCount: null,
+        redelivery: null,
+        blocked,
+        createdAt: now,
+      });
+      meter.write();
+    }
+    return {
+      claim: null,
+      blocked,
+      meter: meter.snapshot(),
+      server_time: now,
+      request_id: requestId ?? undefined,
+      // 本次是新结算（空结果也是结算），不是对既有请求的重放。
+      claimed: true,
+    };
+  }
+
+  // ---------------------------------------------------------------- 领取幂等
+
+  private getClaimRequest(
+    subId: string,
+    requestId: string,
+    meter: Meter,
+  ): any | null {
+    meter.seek(); // claim_requests PK
+    const row = this.db
+      .prepare(`SELECT * FROM claim_requests WHERE sub_id = ? AND request_id = ?`)
+      .get(subId, requestId) as any | undefined;
+    if (row) meter.read();
+    return row ?? null;
+  }
+
+  private insertClaimRequest(rec: {
+    subId: string;
+    requestId: string;
+    outcome: 'claimed' | 'empty';
+    msgId: string | null;
+    token: string | null;
+    expiresAt: number | null;
+    deliveryCount: number | null;
+    redelivery: boolean | null;
+    blocked: Record<string, unknown> | null;
+    createdAt: number;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO claim_requests(
+           sub_id, request_id, outcome, msg_id, lease_token, lease_expires_at,
+           delivery_count, redelivery, blocked_json, created_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        rec.subId,
+        rec.requestId,
+        rec.outcome,
+        rec.msgId,
+        rec.token,
+        rec.expiresAt,
+        rec.deliveryCount,
+        rec.redelivery == null ? null : rec.redelivery ? 1 : 0,
+        rec.blocked ? JSON.stringify(rec.blocked) : null,
+        rec.createdAt,
+      );
+  }
+
+  /**
+   * 重放既有领取请求：不触碰租约、队头、投递计数，只按当前回执状态给出明确终态。
+   *  - acked          ：原租约已在有效期内确认；
+   *  - lease_expired  ：原租约到期未确认（消息可被新尝试重领，但本请求不再领取）；
+   *  - superseded     ：原租约被同订阅其他工作者的新领取取代；
+   *  - claimed        ：原租约仍有效 —— 返回原消息、原令牌、原到期时间与投递次数；
+   *  - empty          ：原结果为空 —— 仍返回空。
+   * 即使原消息正文已被手动清理、服务已重启，也仅依据持久化记录结算，不会再次领取。
+   */
+  private replayClaim(
+    subId: string,
+    requestId: string,
+    req: any,
+    meter: Meter,
+    now: number,
+  ): ClaimResult {
+    const blocked = req.blocked_json
+      ? (JSON.parse(String(req.blocked_json)) as Record<string, unknown>)
+      : null;
+
+    if (req.outcome === 'empty') {
+      return {
+        claim: null,
+        blocked,
+        meter: meter.snapshot(),
+        server_time: now,
+        request_id: requestId,
+        claimed: false,
+        replay: this.buildReplay(requestId, 'empty', null, req, null),
+      };
+    }
+
+    meter.seek(); // receipts PK
+    const rcpt = this.db
+      .prepare(`SELECT * FROM receipts WHERE sub_id = ? AND msg_id = ?`)
+      .get(subId, req.msg_id) as any | undefined;
+    if (rcpt) meter.read();
+
+    let state: ClaimReplayState;
+    if (!rcpt) {
+      // 回执持久保留，正常不会缺失；缺失说明原租约记录已不可信，按被取代处理。
+      state = 'superseded';
+    } else if (rcpt.state === 'acked') {
+      // 令牌未变：就是本次租约被确认；令牌已变：本次租约先被取代，之后由新领取确认。
+      state = rcpt.lease_token === req.lease_token ? 'acked' : 'superseded';
+    } else if (rcpt.state === 'claimed' && rcpt.lease_token === req.lease_token) {
+      state = Number(rcpt.lease_expires_at) > now ? 'claimed' : 'lease_expired';
+    } else {
+      // 令牌已变（被重领）或回执被扫成 skipped：原租约都已不再有效。
+      state = 'superseded';
+    }
+
+    meter.seek(); // messages PK（可能已回收正文，但元数据仍在）
+    const msg = this.getMessageView(String(req.msg_id)) as any;
+    if (msg) meter.read();
+    let payload: unknown = null;
+    if (state === 'claimed' && msg && !msg.body_reclaimed) {
+      payload = msg.payload;
+      if (payload !== null) meter.seek(); // bodies PK
+    }
+
+    const replay = this.buildReplay(requestId, state, msg, req, payload);
+    return {
+      claim: state === 'claimed' ? this.replayClaimPayload(msg, req, payload) : null,
+      blocked: null,
+      meter: meter.snapshot(),
+      server_time: now,
+      request_id: requestId,
+      claimed: false,
+      replay,
+    };
+  }
+
+  private replayClaimPayload(
+    msg: any,
+    req: any,
+    payload: unknown,
+  ): Record<string, unknown> {
+    return {
+      ...msg,
+      payload,
+      lease_token: req.lease_token,
+      lease_expires_at: Number(req.lease_expires_at),
+      delivery_count: Number(req.delivery_count),
+      redelivery: Number(req.redelivery) === 1,
+    };
+  }
+
+  private buildReplay(
+    requestId: string,
+    state: ClaimReplayState,
+    msg: any,
+    req: any,
+    payload: unknown,
+  ): ClaimReplay {
+    return {
+      request_id: requestId,
+      state,
+      outcome: state === 'empty' ? 'empty' : 'ok',
+      message_id: req.msg_id == null ? null : String(req.msg_id),
+      payload,
+      device_id: msg ? String(msg.device_id) : null,
+      seq: msg ? Number(msg.seq) : null,
+      published_at: msg ? Number(msg.published_at) : null,
+      first_deadline_at: msg ? Number(msg.first_deadline_at) : null,
+      body_reclaimed: msg ? !!msg.body_reclaimed : null,
+      lease_token: req.lease_token == null ? null : String(req.lease_token),
+      lease_expires_at: req.lease_expires_at == null ? null : Number(req.lease_expires_at),
+      delivery_count: req.delivery_count == null ? null : Number(req.delivery_count),
+      redelivery: req.redelivery == null ? null : Number(req.redelivery) === 1,
+      blocked: null,
+    } as ClaimReplay;
   }
 
   // ---------------------------------------------------------------- 确认
@@ -582,6 +822,7 @@ export class InspectionService {
       bodies_present: one(`SELECT COUNT(*) n FROM bodies`),
       bodies_reclaimed: one(`SELECT COUNT(*) n FROM messages WHERE body_reclaimed=1`),
       heads: one(`SELECT COUNT(*) n FROM heads`),
+      claim_requests: one(`SELECT COUNT(*) n FROM claim_requests`),
       receipts: {
         pending: one(`SELECT COUNT(*) n FROM receipts WHERE state='pending'`),
         claimed: one(`SELECT COUNT(*) n FROM receipts WHERE state='claimed'`),
@@ -592,8 +833,7 @@ export class InspectionService {
   }
 
   /** 管理端查看某条消息在各订阅下的回执状态（测试与排障用）。 */
-  messageReceipts(messageId: string) {
-    const msg = this.getMessageView(messageId);
+  messageReceipts(messageId: string) {    const msg = this.getMessageView(messageId);
     if (!msg) notFound('MESSAGE_NOT_FOUND', messageId);
     const rows = this.db
       .prepare(
